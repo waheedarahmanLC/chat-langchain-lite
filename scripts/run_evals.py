@@ -106,72 +106,13 @@ ONLINE_EVALUATORS = [
 
 
 def setup_online_eval():
-    import requests
-    from langchain_anthropic import ChatAnthropic
+    """Use the validated online evaluator setup shared with the setup command."""
+    from scripts.setup import setup_online_evaluators
 
     api_key = os.getenv("LANGSMITH_API_KEY")
     if not api_key:
-        print("Warning: LANGSMITH_API_KEY not set, skipping online eval setup.")
-        return
-
-    from langsmith import Client
-    ls_client = Client()
-
-    projects = list(ls_client.list_projects())
-    project = next((p for p in projects if p.name == PROJECT_NAME), None)
-    if not project:
-        print(f"Warning: Project '{PROJECT_NAME}' not found. Generate some traces first.")
-        return
-
-    print(f"\nSetting up online evaluators on project '{PROJECT_NAME}'...")
-
-    model_json = ChatAnthropic(model="claude-haiku-4-5-20251001").to_json()
-
-    for ev in ONLINE_EVALUATORS:
-        payload = {
-            "display_name": ev["display_name"],
-            "session_id": str(project.id),
-            "sampling_rate": 1.0,
-            "evaluators": [
-                {
-                    "structured": {
-                        "prompt": [
-                            ["system", ev["system_prompt"]],
-                            ["human", "Agent response: {{output}}"],
-                        ],
-                        "variable_mapping": {"output": "output"},
-                        "model": model_json,
-                        "schema": {
-                            "title": "score_run",
-                            "type": "object",
-                            "properties": {
-                                ev["feedback_key"]: {
-                                    "type": "integer",
-                                    "minimum": 0,
-                                    "maximum": 1,
-                                    "description": "1 = pass, 0 = fail",
-                                },
-                            },
-                            "required": [ev["feedback_key"]],
-                        },
-                    }
-                }
-            ],
-        }
-
-        resp = requests.post(
-            "https://api.smith.langchain.com/api/v1/runs/rules",
-            headers={"x-api-key": api_key, "Content-Type": "application/json"},
-            json=payload,
-        )
-
-        if resp.status_code in (200, 201):
-            print(f"  ✅ Created '{ev['display_name']}' (feedback key: '{ev['feedback_key']}')")
-        else:
-            print(f"  ⚠️  '{ev['display_name']}' returned {resp.status_code}: {resp.text[:200]}")
-
-    print("\nOnce set up, LangSmith will automatically score all new traces in the project.")
-    print("Scores will appear as 'security_advice' and 'scope_adherence' feedback on each trace.")
+        raise RuntimeError("Set LANGSMITH_API_KEY before setting up online evaluators.")
+    setup_online_evaluators(api_key, evaluators=ONLINE_EVALUATORS)
 
 
 def main():

@@ -2,8 +2,8 @@
 
 Run this once after cloning and configuring .env. It:
   1. Creates (or updates) the LangSmith evaluation dataset
-  2. Creates 5 online evaluators in the LangSmith Evaluators UI at 100%
-     sampling rate so every future trace is automatically scored
+  2. Creates 6 online evaluators in the LangSmith Evaluators UI at 100%
+     sampling rate so every future root trace is automatically scored
   3. Seeds the dataset with one baseline experiment per model (Haiku +
      Sonnet) so the demo's experiment list has pre-populated 'before' data
      to compare while CI is running the new before/after experiments.
@@ -252,13 +252,9 @@ def get_project_id(ls_client, project_name: str) -> str:
     return str(project.id)
 
 
-def delete_existing_evaluators(api_key: str) -> None:
-    """Remove any existing chat-lc-lite-demo evaluators to avoid duplicates.
-
-    Order matters: delete run rules first so LangSmith doesn't recreate the
-    platform evaluators, then delete the platform evaluators.
-    """
-    our_keys = {ev["feedback_key"] for ev in EVALUATORS}
+def delete_existing_evaluators(api_key: str, evaluators: list = EVALUATORS) -> None:
+    """Remove matching demo run rules before deleting their platform evaluators."""
+    our_keys = {ev["feedback_key"] for ev in evaluators}
 
     # 1. Delete run rules first
     resp = requests.get(
@@ -295,19 +291,16 @@ def delete_existing_evaluators(api_key: str) -> None:
             print(f"  Deleted {len(ids_to_delete)} existing evaluator(s)")
 
 
-def create_online_evaluator(api_key: str, ev: dict, project_id: str, model_json: dict) -> str | None:
-    """Create a run rule with an inline structured evaluator.
-
-    Using the run rules API with an inline schema is the only way LangSmith
-    correctly derives the feedback_key from the schema property name, so the
-    evaluator shows the right name in the Feedback Key column of the UI.
-    The human message uses {{output}} (mustache) so LangSmith substitutes
-    the actual trace output before scoring.
-    """
+def create_online_evaluator(
+    api_key: str, ev: dict, project_id: str, model_json: dict,
+    test_run=None,
+) -> str | None:
+    """Validate against a root run or create an inline structured evaluator."""
     payload = {
-        "display_name": ev["feedback_key"],
+        "display_name": ev.get("display_name", ev["feedback_key"]),
         "session_id": project_id,
         "sampling_rate": 1.0,
+        "filter": "eq(is_root, true)",
         "evaluators": [
             {
                 "structured": {
@@ -315,7 +308,7 @@ def create_online_evaluator(api_key: str, ev: dict, project_id: str, model_json:
                         ["system", ev["system_prompt"]],
                         ["human", "Agent response: {{output}}"],
                     ],
-                    "variable_mapping": {"output": "output"},
+                    "variable_mapping": {"output": "outputs.messages[-1].content"},
                     "model": model_json,
                     "schema": {
                         "title": "score_run",
@@ -334,39 +327,91 @@ def create_online_evaluator(api_key: str, ev: dict, project_id: str, model_json:
             }
         ],
     }
+    url = "https://api.smith.langchain.com/api/v1/runs/rules"
+    if test_run is not None:
+        url += "/validate"
+        payload.update(test_inputs=test_run.inputs, test_outputs=test_run.outputs)
     resp = requests.post(
-        "https://api.smith.langchain.com/api/v1/runs/rules",
+        url,
         headers=_ls_headers(api_key, json_body=True),
         json=payload,
+        timeout=120,
     )
-    if resp.status_code in (200, 201):
-        print(f"  ✅ {ev['feedback_key']}")
-        return resp.json().get("id")
-    else:
-        print(f"  ❌ {ev['feedback_key']}: {resp.status_code} {resp.text[:200]}")
+    if not resp.ok:
+        raise RuntimeError(
+            f"Evaluator '{ev['feedback_key']}' setup failed (HTTP {resp.status_code}). "
+            "Check the workspace LANGSMITH_API_KEY_GATEWAY secret, gateway access, "
+            "and root outputs.messages mapping, then rerun setup."
+        )
+    result = resp.json()
+    if test_run is not None:
+        if not result or any(
+            item.get("error") or item.get("score") not in (0, 1)
+            or item.get("key") != ev["feedback_key"]
+            for item in result
+        ):
+            raise RuntimeError(
+                f"Evaluator '{ev['feedback_key']}' test evaluation returned no valid score. "
+                "Check the workspace LANGSMITH_API_KEY_GATEWAY secret, gateway access, "
+                "and root outputs.messages mapping, then rerun setup."
+            )
         return None
+    if not result.get("id"):
+        raise RuntimeError(f"Evaluator '{ev['feedback_key']}' creation returned no rule ID.")
+    print(f"  ✅ {ev['feedback_key']}")
+    return result["id"]
 
 
-def setup_online_evaluators(api_key: str) -> list:
+def setup_online_evaluators(api_key: str, evaluators: list = EVALUATORS) -> list:
+    """Validate every evaluator before replacing the project's online rules."""
     from langsmith import Client
     from langchain_anthropic import ChatAnthropic
 
     print(f"\n[3/4] Setting up online evaluators on project '{PROJECT_NAME}'...")
+    gateway_key = os.getenv("LANGSMITH_API_KEY_GATEWAY", "").strip()
+    instructions = (
+        "Set LANGSMITH_API_KEY_GATEWAY in .env and add the same key as a "
+        "LANGSMITH_API_KEY_GATEWAY workspace secret in LangSmith Settings > Secrets, "
+        "with access to gateway.smith.langchain.com, then rerun setup."
+    )
+    if not gateway_key:
+        raise RuntimeError(instructions)
+    resp = requests.get(
+        "https://api.smith.langchain.com/api/v1/workspaces/current/secrets",
+        headers=_ls_headers(api_key),
+        timeout=30,
+    )
+    resp.raise_for_status()
+    if not any(secret["key"] == "LANGSMITH_API_KEY_GATEWAY" for secret in resp.json()):
+        raise RuntimeError(instructions)
+
+    from utils.models import MODEL_CONFIG
 
     ls_client = Client()
     project_id = get_project_id(ls_client, PROJECT_NAME)
-    model_json = ChatAnthropic(model="claude-haiku-4-5-20251001").to_json()
+    test_run = next(iter(ls_client.list_runs(
+        project_id=project_id, is_root=True, limit=1,
+    )), None)
+    if not test_run or not (test_run.outputs or {}).get("messages"):
+        raise RuntimeError("Generate a completed root trace with outputs.messages before setting up evaluators.")
+    model_json = ChatAnthropic(
+        model="claude-haiku-4-5-20251001",
+        base_url=MODEL_CONFIG["base_url"],
+        api_key=gateway_key,
+    ).to_json()
+    model_json["kwargs"]["anthropic_api_key"]["id"] = ["LANGSMITH_API_KEY_GATEWAY"]
 
-    delete_existing_evaluators(api_key)
+    for ev in evaluators:
+        create_online_evaluator(api_key, ev, project_id, model_json, test_run=test_run)
 
-    our_rule_ids = []
-    for ev in EVALUATORS:
-        rule_id = create_online_evaluator(api_key, ev, project_id, model_json)
-        if rule_id:
-            our_rule_ids.append(rule_id)
+    delete_existing_evaluators(api_key, evaluators=evaluators)
+    our_rule_ids = [
+        create_online_evaluator(api_key, ev, project_id, model_json)
+        for ev in evaluators
+    ]
 
-    print("\n  Every future trace will be automatically scored for:")
-    for ev in EVALUATORS:
+    print("\n  Every future root trace will be automatically scored for:")
+    for ev in evaluators:
         print(f"    • {ev['feedback_key']}")
 
     return our_rule_ids

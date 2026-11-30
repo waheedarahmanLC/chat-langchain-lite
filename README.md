@@ -69,7 +69,7 @@ python -m scripts.setup
 This does three things in one command:
 1. **Creates the LangSmith project** by sending one trace (required before online evaluators can be registered)
 2. **Creates the dataset** `chat-lc-lite-scope-<your-name>` with 3 curated test cases, then tags that version as `baseline` in LangSmith
-3. **Creates 6 online evaluators** in the LangSmith Evaluators UI at 100% sampling rate — every future trace is automatically scored for `security_advice`, `scope_adherence`, `tool_usage`, `response_completeness`, `professional_tone`, and `factual_accuracy`. Their run rule IDs are saved to `.demo_state.json` so cleanup can tell them apart from evaluators Engine adds.
+3. **Creates 6 online evaluators** in the LangSmith Evaluators UI at 100% sampling rate — every future root trace is automatically scored for `security_advice`, `scope_adherence`, `tool_usage`, `response_completeness`, `professional_tone`, and `factual_accuracy`. Their run rule IDs are saved to `.demo_state.json` so cleanup can tell them apart from evaluators Engine adds.
 
 Only needs to be run once. Between demos, run `python -m scripts.cleanup` instead.
 
@@ -175,9 +175,13 @@ Two LLM-as-judge evaluators run in CI (offline). Claude Haiku scores each 0 or 1
 
 ## Online Evaluators
 
-Online evaluators run automatically on every trace as it arrives in LangSmith. This gives Engine a continuous signal on live traffic, not just offline evals on a fixed dataset.
+Online evaluators run automatically on every root trace as it arrives in LangSmith. This gives Engine a continuous signal on live traffic, not just offline evals on a fixed dataset.
 
 Six online evaluators are registered by `python -m scripts.setup`: `security_advice`, `scope_adherence`, `tool_usage`, `response_completeness`, `professional_tone`, and `factual_accuracy`.
+
+Evaluators use the application's LangSmith gateway URL. Set `LANGSMITH_API_KEY_GATEWAY` in `.env` and add it as a workspace secret with the same name in LangSmith Settings → Secrets, allowing access to `gateway.smith.langchain.com`. A local key alone does not configure the hosted evaluator; no direct Anthropic key is required for online scoring.
+
+Setup checks the credential configuration and tests all six evaluators on the latest root trace before replacing existing rules. Generate a completed trace with `outputs.messages` first. Missing credentials, failed API calls, mapping errors, or test results without a score stop setup with an error. Rules score only root runs and map the final message content to the response, excluding intermediate tool messages. `scripts.run_evals --setup-online-eval` uses the same validation.
 
 ## CI/CD
 
